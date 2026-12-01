@@ -12,12 +12,15 @@ depends: []
 
 #include "database.hpp"
 #include "gpio.hpp"
+#include "logger.hpp"
 #include "message.hpp"
 #include "pid.hpp"
 #include "pwm.hpp"
 #include "ramfs.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
+#include "timebase.hpp"
+#include "timer.hpp"
 #include "transform.hpp"
 
 #define BMI088_REG_ACCL_CHIP_ID (0x00)
