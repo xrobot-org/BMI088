@@ -366,12 +366,16 @@ class BMI088
         {
           auto timestamp = LibXR::Timebase::GetMicroseconds();
           // 首次中断只建立时间基准。The first edge has no preceding sample.
-          if (bmi088->last_gyro_int_time_ != 0)
+          if (bmi088->has_last_gyro_int_time_)
           {
             const auto dt = timestamp - bmi088->last_gyro_int_time_;
             bmi088->gyro_period_us_.store(static_cast<uint32_t>(std::min<uint64_t>(
                                               dt.ToMicrosecond(), UINT32_MAX - 1U)),
                                           std::memory_order_relaxed);
+          }
+          else
+          {
+            bmi088->has_last_gyro_int_time_ = true;
           }
           bmi088->last_gyro_int_time_ = timestamp;
           bmi088->sample_timestamp_ = timestamp;
@@ -871,6 +875,7 @@ class BMI088
 
   LibXR::MicrosecondTimestamp sample_timestamp_ = 0;
   LibXR::MicrosecondTimestamp last_gyro_int_time_ = 0;
+  bool has_last_gyro_int_time_ = false;  // ISR only. Zero is a valid timestamp.
   std::atomic<uint32_t> gyro_period_us_{UINT32_MAX};
 
   float target_temperature_ = 25.0f;
