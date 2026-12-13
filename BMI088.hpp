@@ -8,6 +8,8 @@ depends: []
 // clang-format on
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <memory>
 
 #include "database.hpp"
@@ -363,7 +365,14 @@ class BMI088
         [](bool in_isr, BMI088* bmi088)
         {
           auto timestamp = LibXR::Timebase::GetMicroseconds();
-          bmi088->dt_gyro_ = timestamp - bmi088->last_gyro_int_time_;
+          // 首次中断只建立时间基准。The first edge has no preceding sample.
+          if (bmi088->last_gyro_int_time_ != 0)
+          {
+            const auto dt = timestamp - bmi088->last_gyro_int_time_;
+            bmi088->gyro_period_us_.store(static_cast<uint32_t>(std::min<uint64_t>(
+                                              dt.ToMicrosecond(), UINT32_MAX - 1U)),
+                                          std::memory_order_relaxed);
+          }
           bmi088->last_gyro_int_time_ = timestamp;
           bmi088->sample_timestamp_ = timestamp;
 
@@ -514,9 +523,15 @@ class BMI088
         break;
     }
 
-    if (std::fabs(ideal_gyro_dt - dt_gyro_.ToSecondf()) > 0.0003f)
+    const auto period_us = gyro_period_us_.load(std::memory_order_relaxed);
+    if (period_us == UINT32_MAX)
     {
-      XR_LOG_WARN("BMI088 Frequency Error: %6f", dt_gyro_.ToSecondf());
+      return;
+    }
+    const float dt = LibXR::MicrosecondTimestamp::Duration(period_us).ToSecondf();
+    if (std::fabs(ideal_gyro_dt - dt) > 0.0003f)
+    {
+      XR_LOG_WARN("BMI088 Frequency Error: %6f", dt);
     }
   }
 
@@ -856,7 +871,7 @@ class BMI088
 
   LibXR::MicrosecondTimestamp sample_timestamp_ = 0;
   LibXR::MicrosecondTimestamp last_gyro_int_time_ = 0;
-  LibXR::MicrosecondTimestamp::Duration dt_gyro_ = 0;
+  std::atomic<uint32_t> gyro_period_us_{UINT32_MAX};
 
   float target_temperature_ = 25.0f;
 
