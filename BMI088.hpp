@@ -9,7 +9,9 @@ depends: []
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 
 #include "database.hpp"
@@ -163,44 +165,6 @@ class BMI088
   static constexpr float M_DEG2RAD_MULT = 0.01745329251f;
 
   /**
-   * @brief 拉低指定传感器的片选。
-   *        Assert the chip select of the given sensor.
-   *
-   * @param device 目标传感器。
-   *               Target sensor.
-   */
-  void Select(Device device)
-  {
-    if (device == Device::ACCELMETER)
-    {
-      cs_accl_->Write(false);
-    }
-    else
-    {
-      cs_gyro_->Write(false);
-    }
-  }
-
-  /**
-   * @brief 释放指定传感器的片选。
-   *        Release the chip select of the given sensor.
-   *
-   * @param device 目标传感器。
-   *               Target sensor.
-   */
-  void Deselect(Device device)
-  {
-    if (device == Device::ACCELMETER)
-    {
-      cs_accl_->Write(true);
-    }
-    else
-    {
-      cs_gyro_->Write(true);
-    }
-  }
-
-  /**
    * @brief 写一个寄存器，并在写后等待 1 ms。
    *        Write one register, then wait 1 ms.
    *
@@ -211,14 +175,17 @@ class BMI088
    * @param data 写入的值。
    *             Value to write.
    */
-  void WriteSingle(Device device, uint8_t reg, uint8_t data)
+  bool WriteSingle(Device device, uint8_t reg, uint8_t data)
   {
-    Select(device);
-    spi_->MemWrite(reg, data, op_spi_);
-    Deselect(device);
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg & 0x7Fu), data};
+    const auto ans =
+        (device == Device::ACCELMETER)
+            ? sync_accl_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx)))
+            : sync_gyro_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx)));
 
     /* For accelmeter, two write operations need at least 2us */
     LibXR::Thread::Sleep(1);
+    return ans == LibXR::ErrorCode::OK;
   }
 
   /**
@@ -230,23 +197,34 @@ class BMI088
    *               Target sensor.
    * @param reg 寄存器地址。
    *            Register address.
-   * @return 寄存器的值。
-   *         Register value.
+   * @param ok 可选输出参数，指示本次 SPI 传输是否成功。
+   *           Optional output flag indicating whether the SPI transfer succeeded.
+   * @return 寄存器的值（传输失败时为 0）。
+   *         Register value (0 on transfer failure).
    */
-  uint8_t ReadSingle(Device device, uint8_t reg)
+  uint8_t ReadSingle(Device device, uint8_t reg, bool* ok = nullptr)
   {
-    Select(device);
-    spi_->MemRead(reg, {rw_buffer_, 2}, op_spi_);
-    Deselect(device);
-
     if (device == Device::ACCELMETER)
     {
-      return rw_buffer_[1];
+      const uint8_t tx[3] = {static_cast<uint8_t>(reg | 0x80u), 0x00u, 0x00u};
+      uint8_t rx[3] = {};
+      const auto ans =
+          sync_accl_rw_(LibXR::RawData(rx, sizeof(rx)), LibXR::ConstRawData(tx, sizeof(tx)));
+      if (ok != nullptr)
+      {
+        *ok = (ans == LibXR::ErrorCode::OK);
+      }
+      return (ans == LibXR::ErrorCode::OK) ? rx[2] : 0u;
     }
-    else
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg | 0x80u), 0x00u};
+    uint8_t rx[2] = {};
+    const auto ans =
+        sync_gyro_rw_(LibXR::RawData(rx, sizeof(rx)), LibXR::ConstRawData(tx, sizeof(tx)));
+    if (ok != nullptr)
     {
-      return rw_buffer_[0];
+      *ok = (ans == LibXR::ErrorCode::OK);
     }
+    return (ans == LibXR::ErrorCode::OK) ? rx[1] : 0u;
   }
 
   /**
@@ -259,12 +237,31 @@ class BMI088
    *            Start register address.
    * @param len 读取字节数。
    *            Number of bytes to read.
+   * @return 读取成功为 true，否则为 false。
+   *         True when the SPI transfer succeeds, false otherwise.
    */
-  void Read(Device device, uint8_t reg, uint8_t len)
+  bool Read(Device device, uint8_t reg, uint8_t len)
   {
-    Select(device);
-    spi_->MemRead(reg, {rw_buffer_, len}, op_spi_);
-    Deselect(device);
+    const size_t total_len = static_cast<size_t>(len) + 1u;
+    if (len == 0u || total_len > sizeof(rw_tx_buffer_) || len > sizeof(rw_buffer_))
+    {
+      return false;
+    }
+
+    std::memset(rw_tx_buffer_, 0, total_len);
+    rw_tx_buffer_[0] = static_cast<uint8_t>(reg | 0x80u);
+
+    const auto ans = (device == Device::ACCELMETER)
+                         ? sync_accl_rw_(LibXR::RawData{rw_rx_buffer_, total_len},
+                                         LibXR::ConstRawData{rw_tx_buffer_, total_len})
+                         : sync_gyro_rw_(LibXR::RawData{rw_rx_buffer_, total_len},
+                                         LibXR::ConstRawData{rw_tx_buffer_, total_len});
+    if (ans != LibXR::ErrorCode::OK)
+    {
+      return false;
+    }
+    std::memcpy(rw_buffer_, rw_rx_buffer_ + 1, len);
+    return true;
   }
 
   /**
@@ -345,19 +342,23 @@ class BMI088
             LibXR::Topic::CreateTopic<decltype(gyro_data_)>(param.gyro_topic_name)),
         topic_accl_(
             LibXR::Topic::CreateTopic<decltype(accl_data_)>(param.accl_topic_name)),
-        cs_accl_(std::addressof(accl_cs)),
-        cs_gyro_(std::addressof(gyro_cs)),
         int_gyro_(std::addressof(gyro_int)),
-        spi_(std::addressof(spi)),
+        spi_accl_(spi.RegisterDevice(std::addressof(accl_cs), false)),
+        spi_gyro_(spi.RegisterDevice(std::addressof(gyro_cs), false)),
+        sync_accl_rw_(LibXR::MakeSync(spi_accl_.ReadAndWrite,
+                                      std::chrono::milliseconds{kSpiTimeoutMs})),
+        sync_gyro_rw_(LibXR::MakeSync(spi_gyro_.ReadAndWrite,
+                                      std::chrono::milliseconds{kSpiTimeoutMs})),
         pwm_(std::addressof(heater_pwm)),
         rotation_(std::move(param.rotation)),
         pid_heat_(param.pid_param),
-        op_spi_(sem_spi_),
         cmd_file_(LibXR::RamFS::CreateFile("bmi088", CommandFunc, this)),
         gyro_data_key_(database, "bmi088_gyro_data",
                        Eigen::Matrix<float, 3, 1>(0.0, 0.0, 0.0))
   {
     ramfs.Add(cmd_file_);
+    accl_cs.Write(true);
+    gyro_cs.Write(true);
 
     int_gyro_->DisableInterrupt();
 
@@ -431,17 +432,19 @@ class BMI088
     LibXR::Thread::Sleep(30);
 
     /* Need to read chip id twice */
-    ReadSingle(Device::ACCELMETER, BMI088_REG_ACCL_CHIP_ID);
-    ReadSingle(Device::GYROSCOPE, BMI088_REG_GYRO_CHIP_ID);
+    (void)ReadSingle(Device::ACCELMETER, BMI088_REG_ACCL_CHIP_ID);
+    (void)ReadSingle(Device::GYROSCOPE, BMI088_REG_GYRO_CHIP_ID);
 
-    auto accl_id = ReadSingle(Device::ACCELMETER, BMI088_REG_ACCL_CHIP_ID);
-    auto gyro_id = ReadSingle(Device::GYROSCOPE, BMI088_REG_GYRO_CHIP_ID);
+    bool accl_ok = false;
+    bool gyro_ok = false;
+    auto accl_id = ReadSingle(Device::ACCELMETER, BMI088_REG_ACCL_CHIP_ID, &accl_ok);
+    auto gyro_id = ReadSingle(Device::GYROSCOPE, BMI088_REG_GYRO_CHIP_ID, &gyro_ok);
 
-    if (accl_id != BMI088_CHIP_ID_ACCL)
+    if (!accl_ok || accl_id != BMI088_CHIP_ID_ACCL)
     {
       return false;
     }
-    if (gyro_id != BMI088_CHIP_ID_GYRO)
+    if (!gyro_ok || gyro_id != BMI088_CHIP_ID_GYRO)
     {
       return false;
     }
@@ -549,18 +552,35 @@ class BMI088
    */
   static void ThreadFunc(BMI088* bmi088)
   {
+    bool read_failed = false;
     while (true)
     {
       if (bmi088->new_data_.Wait(50) == LibXR::ErrorCode::OK)
       {
         const auto sample_timestamp = bmi088->sample_timestamp_;
 
-        bmi088->RecvGyro();
-        bmi088->ParseGyroData();
-        bmi088->RecvAccel();
-        bmi088->ParseAccelData();
-        bmi088->topic_accl_.Publish(bmi088->accl_data_, sample_timestamp);
-        bmi088->topic_gyro_.Publish(bmi088->gyro_data_, sample_timestamp);
+        bool pair_ok = false;
+        if (bmi088->RecvGyro())
+        {
+          bmi088->ParseGyroData();
+          if (bmi088->RecvAccel())
+          {
+            bmi088->ParseAccelData();
+            pair_ok = true;
+          }
+        }
+
+        if (pair_ok)
+        {
+          read_failed = false;
+          bmi088->topic_accl_.Publish(bmi088->accl_data_, sample_timestamp);
+          bmi088->topic_gyro_.Publish(bmi088->gyro_data_, sample_timestamp);
+        }
+        else if (!read_failed)
+        {
+          read_failed = true;
+          XR_LOG_WARN("BMI088: SPI read failed.");
+        }
       }
       else
       {
@@ -589,18 +609,18 @@ class BMI088
    *        Read the raw accelerometer data (including the temperature) into the internal
    *        buffer.
    */
-  void RecvAccel(void)
+  bool RecvAccel(void)
   {
-    Read(Device::ACCELMETER, BMI088_REG_ACCL_X_LSB, BMI088_ACCL_RX_BUFF_LEN);
+    return Read(Device::ACCELMETER, BMI088_REG_ACCL_X_LSB, BMI088_ACCL_RX_BUFF_LEN);
   }
 
   /**
    * @brief 读取陀螺仪原始数据到内部缓冲区。
    *        Read the raw gyroscope data into the internal buffer.
    */
-  void RecvGyro(void)
+  bool RecvGyro(void)
   {
-    Read(Device::GYROSCOPE, BMI088_REG_GYRO_X_LSB, BMI088_GYRO_RX_BUFF_LEN);
+    return Read(Device::GYROSCOPE, BMI088_REG_GYRO_X_LSB, BMI088_GYRO_RX_BUFF_LEN);
   }
 
   /**
@@ -880,18 +900,22 @@ class BMI088
 
   float target_temperature_ = 25.0f;
 
-  uint8_t rw_buffer_[20];
+  uint8_t rw_buffer_[20] = {};
+  uint8_t rw_rx_buffer_[sizeof(rw_buffer_) + 1U] = {};
+  uint8_t rw_tx_buffer_[sizeof(rw_buffer_) + 1U] = {};
   Eigen::Matrix<float, 3, 1> gyro_data_, accl_data_;
   LibXR::Topic topic_gyro_, topic_accl_;
-  LibXR::GPIO *cs_accl_, *cs_gyro_, *int_gyro_;
-  LibXR::SPI* spi_;
+  LibXR::GPIO* int_gyro_;
+  static constexpr uint32_t kSpiTimeoutMs = 20U;
+  LibXR::SPIDevice spi_accl_, spi_gyro_;
+  LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> sync_accl_rw_;
+  LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> sync_gyro_rw_;
   LibXR::PWM* pwm_;
 
   LibXR::Quaternion<float> rotation_;
 
   LibXR::PID<float> pid_heat_;
-  LibXR::Semaphore sem_spi_, new_data_;
-  LibXR::SPI::OperationRW op_spi_;
+  LibXR::Semaphore new_data_;
 
   LibXR::RamFS::File cmd_file_;
 
